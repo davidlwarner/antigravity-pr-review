@@ -1,0 +1,99 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Unit Tests (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: [ '3.11', '3.12' ]
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+
+      - name: Run Unit Tests
+        env:
+          PYTHON_VERSION: ${{ matrix.python-version }}
+        run: |
+          uv run --python "$PYTHON_VERSION" --frozen --only-group dev \
+            python -m unittest discover -s scripts -p "test_*.py" -v
+
+  validate-yaml:
+    name: Validate YAML & Actions Security
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+
+      - name: Validate Action and Workflow YAML
+        run: |
+          uv run --python 3.12 --frozen --only-group dev python - <<'PY'
+          import glob
+          import re
+          import sys
+          import yaml
+
+          files = ["action.yml", ".github/dependabot.yml"] + sorted(
+              glob.glob(".github/workflows/*.yml")
+          )
+          sha_re = re.compile(r"@[0-9a-f]{40}$")
+          errors = []
+
+          for path in files:
+              with open(path, "r", encoding="utf-8") as f:
+                  data = yaml.safe_load(f)
+              if not isinstance(data, dict):
+                  errors.append(f"{path}: root must be a YAML mapping")
+                  continue
+
+              if path == "action.yml":
+                  for key in ("name", "description", "inputs", "outputs", "runs"):
+                      if key not in data:
+                          errors.append(f"{path}: missing required key '{key}'")
+
+              def walk(node):
+                  if isinstance(node, dict):
+                      uses = node.get("uses")
+                      if (
+                          isinstance(uses, str)
+                          and not uses.startswith("./")
+                          and not uses.startswith("davidlwarner/antigravity-pr-review@")
+                      ):
+                          if not sha_re.search(uses):
+                              errors.append(f"{path}: third-party action not pinned to 40-char SHA: {uses}")
+                      run_val = node.get("run")
+                      if isinstance(run_val, str) and ("$" + "{{") in run_val:
+                          errors.append(f"{path}: inline GitHub expression found in run block")
+                      for v in node.values():
+                          walk(v)
+                  elif isinstance(node, list):
+                      for item in node:
+                          walk(item)
+
+              walk(data)
+              print(f"Validated {path}")
+
+          if errors:
+              for err in errors:
+                  print(f"ERROR: {err}", file=sys.stderr)
+              sys.exit(1)
+
+          print("All YAML and security checks passed.")
+          PY
