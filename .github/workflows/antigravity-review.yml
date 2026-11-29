@@ -40,6 +40,7 @@ jobs:
           COMMENT_USER_TYPE: ${{ github.event.comment.user.type }}
           COMMENT_AUTHOR_ASSOC: ${{ github.event.comment.author_association }}
           COMMENT_BODY: ${{ github.event.comment.body }}
+          ALLOWED_ASSOCS: OWNER,MEMBER,COLLABORATOR
           INPUT_PR_NUMBER: ${{ inputs.pr_number }}
           EVENT_PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
           DEFAULT_BASE_REF: ${{ github.base_ref || github.event.pull_request.base.ref || 'main' }}
@@ -52,6 +53,7 @@ jobs:
               echo "Skipping draft pull request."
               SHOULD_RUN="false"
             elif [ "$PR_HEAD_REPO" != "$GITHUB_REPOSITORY" ]; then
+              # Stricter than pr-review.yml: this workflow invokes `uses: ./`, so fork PRs must never run local action code.
               echo "Skipping fork pull request for self-review security."
               SHOULD_RUN="false"
             fi
@@ -60,9 +62,20 @@ jobs:
               SHOULD_RUN="false"
             elif ! printf '%s' "$COMMENT_BODY" | grep -qiF -- '@antigravity review'; then
               SHOULD_RUN="false"
-            elif [[ ! ",OWNER,MEMBER,COLLABORATOR," == *",$COMMENT_AUTHOR_ASSOC,"* ]]; then
-              echo "Skipping unauthorized comment trigger (association: $COMMENT_AUTHOR_ASSOC)."
-              SHOULD_RUN="false"
+            else
+              AUTHORIZED="false"
+              IFS=',' read -ra ALLOWED_ARR <<< "$ALLOWED_ASSOCS"
+              for role in "${ALLOWED_ARR[@]}"; do
+                trimmed=$(printf '%s' "$role" | tr -d '[:space:]')
+                if [ -n "$trimmed" ] && [ "$COMMENT_AUTHOR_ASSOC" = "$trimmed" ]; then
+                  AUTHORIZED="true"
+                  break
+                fi
+              done
+              if [ "$AUTHORIZED" != "true" ]; then
+                echo "Skipping unauthorized comment trigger (association: $COMMENT_AUTHOR_ASSOC)."
+                SHOULD_RUN="false"
+              fi
             fi
           fi
 
