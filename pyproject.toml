@@ -1,0 +1,15 @@
+[project]
+name = "antigravity-pr-review"
+version = "1.0.0"
+description = "Automated pull request code reviews powered by Google Antigravity."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+dependencies = [
+    "google-antigravity",
+]
+
+[dependency-groups]
+dev = [
+    "pyyaml>=6.0",
+]
