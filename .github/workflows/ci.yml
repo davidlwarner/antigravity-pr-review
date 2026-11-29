@@ -43,20 +43,33 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
 
       - name: Validate Action and Workflow YAML
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           uv run --python 3.12 --frozen --only-group dev python - <<'PY'
           import glob
+          import os
           import re
           import sys
           import yaml
 
-          files = ["action.yml", ".github/dependabot.yml"] + sorted(
-              glob.glob(".github/workflows/*.yml")
-          )
+          required_files = ["action.yml", ".github/dependabot.yml"]
+          workflow_files = sorted(glob.glob(".github/workflows/*.yml"))
+          files = required_files + workflow_files
           sha_re = re.compile(r"@[0-9a-f]{40}$")
+          repo_name = os.environ.get("GITHUB_REPOSITORY", "").strip()
+          self_tag_re = (
+              re.compile(rf"^{re.escape(repo_name)}@v\d+(?:\.\d+\.\d+)?$")
+              if repo_name
+              else None
+          )
           errors = []
 
           for path in files:
+              if not os.path.exists(path):
+                  errors.append(f"{path}: required file is missing")
+                  continue
+
               with open(path, "r", encoding="utf-8") as f:
                   data = yaml.safe_load(f)
               if not isinstance(data, dict):
@@ -71,12 +84,9 @@ jobs:
               def walk(node):
                   if isinstance(node, dict):
                       uses = node.get("uses")
-                      if (
-                          isinstance(uses, str)
-                          and not uses.startswith("./")
-                          and not uses.startswith("davidlwarner/antigravity-pr-review@")
-                      ):
-                          if not sha_re.search(uses):
+                      if isinstance(uses, str) and not uses.startswith("./"):
+                          is_self_tag = bool(self_tag_re and self_tag_re.match(uses))
+                          if not is_self_tag and not sha_re.search(uses):
                               errors.append(f"{path}: third-party action not pinned to 40-char SHA: {uses}")
                       run_val = node.get("run")
                       if isinstance(run_val, str) and ("$" + "{{") in run_val:
