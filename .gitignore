@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Temporary PR review outputs
+pr_review.md
+comment_id.txt
+review_reaction.txt
+
+# Secrets & keys (never commit)
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+*id_rsa*
+*id_ed25519*
+
+# OS / Editor
+.DS_Store
+Thumbs.db

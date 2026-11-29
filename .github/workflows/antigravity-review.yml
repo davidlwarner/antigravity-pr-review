@@ -1,0 +1,130 @@
+name: Antigravity Automated PR Review
+
+on:
+  pull_request:
+    types: [ opened, reopened, ready_for_review ]
+  issue_comment:
+    types: [ created ]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Optional PR number to review manually.
+        required: false
+        type: string
+        default: ''
+
+concurrency:
+  group: antigravity-review-${{ github.event.pull_request.number || github.event.issue.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  self-review:
+    name: Antigravity Self-Review
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+
+    steps:
+      - name: Authorize Trigger and Guard Forks
+        id: gate
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          IS_DRAFT: ${{ github.event.pull_request.draft }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          IS_PR_COMMENT: ${{ github.event.issue.pull_request != null }}
+          COMMENT_USER_TYPE: ${{ github.event.comment.user.type }}
+          COMMENT_AUTHOR_ASSOC: ${{ github.event.comment.author_association }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          INPUT_PR_NUMBER: ${{ inputs.pr_number }}
+          EVENT_PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+          DEFAULT_BASE_REF: ${{ github.base_ref || github.event.pull_request.base.ref || 'main' }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          SHOULD_RUN="true"
+
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if [ "$IS_DRAFT" = "true" ]; then
+              echo "Skipping draft pull request."
+              SHOULD_RUN="false"
+            elif [ "$PR_HEAD_REPO" != "$GITHUB_REPOSITORY" ]; then
+              echo "Skipping fork pull request for self-review security."
+              SHOULD_RUN="false"
+            fi
+          elif [ "$EVENT_NAME" = "issue_comment" ]; then
+            if [ "$IS_PR_COMMENT" != "true" ] || [ "$COMMENT_USER_TYPE" = "Bot" ]; then
+              SHOULD_RUN="false"
+            elif ! printf '%s' "$COMMENT_BODY" | grep -qiF -- '@antigravity review'; then
+              SHOULD_RUN="false"
+            elif [[ ! ",OWNER,MEMBER,COLLABORATOR," == *",$COMMENT_AUTHOR_ASSOC,"* ]]; then
+              echo "Skipping unauthorized comment trigger (association: $COMMENT_AUTHOR_ASSOC)."
+              SHOULD_RUN="false"
+            fi
+          fi
+
+          PR_NUM="${INPUT_PR_NUMBER:-$EVENT_PR_NUMBER}"
+          BASE_REF="${DEFAULT_BASE_REF:-main}"
+
+          if [ "$SHOULD_RUN" = "true" ] && [[ "$PR_NUM" =~ ^[0-9]+$ ]]; then
+            PR_META=$(gh pr view "$PR_NUM" --repo "$GITHUB_REPOSITORY" --json isCrossRepository,baseRefName 2>/dev/null || echo "{}")
+            IS_FORK=$(printf '%s' "$PR_META" | jq -r '.isCrossRepository // false')
+            RESOLVED_BASE=$(printf '%s' "$PR_META" | jq -r '.baseRefName // empty')
+            if [ -n "$RESOLVED_BASE" ]; then
+              BASE_REF="$RESOLVED_BASE"
+            fi
+            if [ "$IS_FORK" = "true" ]; then
+              echo "Skipping fork PR #$PR_NUM for self-review security."
+              SHOULD_RUN="false"
+            fi
+          fi
+
+          echo "should_run=$SHOULD_RUN" >> "$GITHUB_OUTPUT"
+          echo "pr_number=$PR_NUM" >> "$GITHUB_OUTPUT"
+          echo "base_ref=$BASE_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Acknowledge Review Request
+        if: steps.gate.outputs.should_run == 'true' && github.event_name == 'issue_comment' && github.event.comment.id != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COMMENT_ID: ${{ github.event.comment.id }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          if [[ "$COMMENT_ID" =~ ^[0-9]+$ ]]; then
+            gh api "repos/$GITHUB_REPOSITORY/issues/comments/$COMMENT_ID/reactions" -f content='eyes' \
+              || echo "Skipping reaction due to token permissions."
+          fi
+
+      - name: Checkout Repository
+        if: steps.gate.outputs.should_run == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Checkout PR Head
+        if: steps.gate.outputs.should_run == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ steps.gate.outputs.pr_number }}
+        run: |
+          if [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+            echo "Checking out PR #$PR_NUMBER..."
+            gh pr checkout "$PR_NUMBER" || true
+          fi
+
+      - name: Run Local Antigravity PR Review Action
+        if: steps.gate.outputs.should_run == 'true'
+        uses: ./
+        with:
+          gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          base_ref: ${{ steps.gate.outputs.base_ref }}
+          pr_number: ${{ steps.gate.outputs.pr_number }}
+          trigger_comment_id: ${{ github.event.comment.id }}
+          review_model: ${{ vars.REVIEW_MODEL || 'gemini-flash-latest' }}
+          review_fallback_models: ${{ vars.REVIEW_FALLBACK_MODELS || 'gemini-pro-latest,gemini-3-flash-preview,gemini-3.1-pro-preview' }}
+          review_focus: 'GitHub Actions security (no script injection, SHA pinning, least-privilege permissions, fork PR guards), Python 3.11+ code quality, secret/private-key leak prevention, and error resilience'
+          fail_on_error: 'false'

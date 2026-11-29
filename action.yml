@@ -1,0 +1,270 @@
+name: Antigravity PR Review
+description: Automated pull request code reviews powered by Google Antigravity with multi-model fallback, sticky comments, and secret redaction.
+author: David Warner
+
+branding:
+  icon: shield
+  color: blue
+
+inputs:
+  gemini_api_key:
+    description: Gemini API key used by the Antigravity SDK. Optional so fork PRs can skip gracefully when secrets are unavailable.
+    required: false
+    default: ''
+  github_token:
+    description: GitHub token with pull-requests:write and issues:write permissions for reading PR context, posting sticky comments, and updating reactions.
+    required: false
+    default: ${{ github.token }}
+  base_ref:
+    description: Target base branch to diff against (e.g. main).
+    required: false
+    default: ${{ github.base_ref || github.event.pull_request.base.ref || 'main' }}
+  pr_number:
+    description: Pull request number to review. Defaults to the triggering PR or issue comment PR.
+    required: false
+    default: ${{ github.event.pull_request.number || github.event.issue.number }}
+  trigger_comment_id:
+    description: Numeric ID of the PR comment that triggered the review (for 👀 → 🚀/👍/😕 reactions).
+    required: false
+    default: ${{ github.event.comment.id }}
+  review_model:
+    description: Primary Gemini model to use for reviews.
+    required: false
+    default: gemini-flash-latest
+  review_fallback_models:
+    description: Comma-separated fallback Gemini models tried if the primary model fails or 404s.
+    required: false
+    default: gemini-pro-latest,gemini-3-flash-preview,gemini-3.1-pro-preview
+  review_focus:
+    description: Optional repository-specific focus areas appended to the reviewer system prompt.
+    required: false
+    default: ''
+  guidelines_files:
+    description: Comma-separated list of repository guideline files to load if present.
+    required: false
+    default: GEMINI.md,AGENTS.md,CLAUDE.md
+  diff_exclude_patterns:
+    description: Comma-separated git pathspec patterns appended to the built-in binary, lockfile, and secret-file exclusions.
+    required: false
+    default: ''
+  trigger_phrase:
+    description: Comment phrase used to trigger manual re-reviews.
+    required: false
+    default: '@antigravity review'
+  max_diff_bytes:
+    description: Maximum git diff size (in characters/bytes) sent to the model before truncation.
+    required: false
+    default: '40000'
+  attempt_timeout_seconds:
+    description: Timeout in seconds per model attempt before rotating to a fallback model.
+    required: false
+    default: '150.0'
+  python_version:
+    description: Python version provisioned by uv to run the review script.
+    required: false
+    default: '3.11'
+  post_comment:
+    description: Whether to upsert the sticky PR review comment automatically ('true' or 'false').
+    required: false
+    default: 'true'
+  update_reactions:
+    description: Whether to finalize trigger comment reactions ('true' or 'false').
+    required: false
+    default: 'true'
+  fail_on_error:
+    description: Whether to fail the action step if the review script encounters an error ('true' or 'false').
+    required: false
+    default: 'false'
+
+outputs:
+  review_path:
+    description: Path to the generated markdown review file (pr_review.md), if created.
+    value: ${{ steps.review.outputs.review_path }}
+  reaction:
+    description: Final reaction verdict (rocket, +1, or confused).
+    value: ${{ steps.review.outputs.reaction }}
+  has_critical_or_important:
+    description: "'true' if open Critical or Important issues were identified, otherwise 'false'."
+    value: ${{ steps.review.outputs.has_critical_or_important }}
+  outcome:
+    description: Execution outcome of the review script ('success' or 'failure').
+    value: ${{ steps.review.outputs.outcome }}
+
+runs:
+  using: composite
+  steps:
+    - name: Set up uv
+      uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      with:
+        enable-cache: false
+
+    - name: Run Antigravity Code Review
+      id: review
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        PYTHON_VERSION: ${{ inputs.python_version }}
+        GEMINI_API_KEY: ${{ inputs.gemini_api_key }}
+        GH_TOKEN: ${{ inputs.github_token }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+        PR_NUMBER: ${{ inputs.pr_number }}
+        TRIGGER_COMMENT_ID: ${{ inputs.trigger_comment_id }}
+        RAW_BASE_REF: ${{ inputs.base_ref }}
+        REVIEW_MODEL: ${{ inputs.review_model }}
+        REVIEW_FALLBACK_MODELS: ${{ inputs.review_fallback_models }}
+        REVIEW_FOCUS: ${{ inputs.review_focus }}
+        GUIDELINES_FILES: ${{ inputs.guidelines_files }}
+        DIFF_EXCLUDE_PATTERNS: ${{ inputs.diff_exclude_patterns }}
+        TRIGGER_PHRASE: ${{ inputs.trigger_phrase }}
+        MAX_DIFF_BYTES: ${{ inputs.max_diff_bytes }}
+        ATTEMPT_TIMEOUT_SECONDS: ${{ inputs.attempt_timeout_seconds }}
+      run: |
+        TARGET_REF="${RAW_BASE_REF:-main}"
+        if [ -z "$TARGET_REF" ]; then
+          TARGET_REF="main"
+        fi
+        export GITHUB_BASE_REF="$TARGET_REF"
+
+        set +e
+        uv run --project "$ACTION_PATH" --python "$PYTHON_VERSION" --frozen --no-dev \
+          python "$ACTION_PATH/scripts/review_pr.py"
+        EXIT_CODE=$?
+        set -e
+
+        if [ "$EXIT_CODE" -eq 0 ]; then
+          echo "outcome=success" >> "$GITHUB_OUTPUT"
+        else
+          echo "outcome=failure" >> "$GITHUB_OUTPUT"
+        fi
+
+        if [ -f pr_review.md ]; then
+          echo "review_path=pr_review.md" >> "$GITHUB_OUTPUT"
+        else
+          echo "review_path=" >> "$GITHUB_OUTPUT"
+        fi
+
+        REACTION="confused"
+        if [ -f review_reaction.txt ]; then
+          REACTION=$(tr -d '[:space:]' < review_reaction.txt)
+        elif [ "$EXIT_CODE" -eq 0 ]; then
+          REACTION="rocket"
+        fi
+        echo "reaction=$REACTION" >> "$GITHUB_OUTPUT"
+
+        if [ "$REACTION" = "+1" ]; then
+          echo "has_critical_or_important=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "has_critical_or_important=false" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Post Sticky Review Comment
+      if: inputs.post_comment == 'true' && steps.review.outputs.review_path != ''
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github_token }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+        PR_NUMBER: ${{ inputs.pr_number }}
+        REVIEW_PATH: ${{ steps.review.outputs.review_path }}
+      run: |
+        PR_NUM="$PR_NUMBER"
+        if [ -z "$PR_NUM" ]; then
+          PR_NUM=$(gh pr view --json number --jq .number 2>/dev/null || true)
+        fi
+
+        if [[ "$PR_NUM" =~ ^[0-9]+$ ]]; then
+          COMMENT_ID=""
+          if [ -f comment_id.txt ]; then
+            RAW_CID=$(tr -d '[:space:]' < comment_id.txt)
+            if [[ "$RAW_CID" =~ ^[0-9]+$ ]]; then
+              COMMENT_ID="$RAW_CID"
+            fi
+          fi
+
+          if [ -z "$COMMENT_ID" ]; then
+            RAW_CID=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUM/comments" \
+              --jq '.[] | select(.body | contains("<!-- antigravity-pr-review -->")) | .id' 2>/dev/null | head -n 1 || true)
+            if [[ "$RAW_CID" =~ ^[0-9]+$ ]]; then
+              COMMENT_ID="$RAW_CID"
+            fi
+          fi
+
+          if [ -n "$COMMENT_ID" ]; then
+            echo "Updating existing sticky review comment #$COMMENT_ID..."
+            gh api "repos/$GITHUB_REPOSITORY/issues/comments/$COMMENT_ID" -X PATCH -F "body=@$REVIEW_PATH" \
+              || gh pr comment "$PR_NUM" --body-file "$REVIEW_PATH" \
+              || echo "Skipping comment update due to token permissions."
+          else
+            echo "Creating new review comment on PR #$PR_NUM..."
+            gh pr comment "$PR_NUM" --body-file "$REVIEW_PATH" \
+              || echo "Skipping comment creation due to token permissions."
+          fi
+        else
+          echo "No active PR number found. Outputting review to log:"
+          cat "$REVIEW_PATH"
+        fi
+
+    - name: Finalize Trigger Comment Reaction
+      if: inputs.update_reactions == 'true' && inputs.trigger_comment_id != ''
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        PYTHON_VERSION: ${{ inputs.python_version }}
+        GH_TOKEN: ${{ inputs.github_token }}
+        COMMENT_ID: ${{ inputs.trigger_comment_id }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+        REVIEW_OUTCOME: ${{ steps.review.outputs.outcome }}
+        REVIEW_PATH: ${{ steps.review.outputs.review_path }}
+        REVIEW_REACTION: ${{ steps.review.outputs.reaction }}
+      run: |
+        if ! [[ "$COMMENT_ID" =~ ^[0-9]+$ ]]; then
+          echo "Skipping reaction finalization: non-numeric comment ID."
+          exit 0
+        fi
+
+        echo "Finalizing trigger comment #$COMMENT_ID status reaction (outcome: $REVIEW_OUTCOME)..."
+        REACTIONS_JSON=$(gh api "repos/$GITHUB_REPOSITORY/issues/comments/$COMMENT_ID/reactions" 2>/dev/null || echo "[]")
+        EYES_IDS=$(echo "$REACTIONS_JSON" | jq -r '.[] | select(.content == "eyes") | .id' 2>/dev/null || true)
+        for RID in $EYES_IDS; do
+          if [[ "$RID" =~ ^[0-9]+$ ]]; then
+            gh api "repos/$GITHUB_REPOSITORY/issues/comments/$COMMENT_ID/reactions/$RID" -X DELETE 2>/dev/null || true
+          fi
+        done
+
+        IS_ERROR="false"
+        if [ "$REVIEW_OUTCOME" != "success" ]; then
+          IS_ERROR="true"
+        elif [ -n "$REVIEW_PATH" ] && [ -f "$REVIEW_PATH" ]; then
+          if grep -q "⚠️" "$REVIEW_PATH"; then
+            IS_ERROR="true"
+          fi
+        else
+          IS_ERROR="true"
+        fi
+
+        if [ "$IS_ERROR" = "true" ]; then
+          echo "Review failed or paused. Adding 😕 reaction..."
+          gh api "repos/$GITHUB_REPOSITORY/issues/comments/$COMMENT_ID/reactions" -f content='confused' 2>/dev/null || true
+        else
+          FINAL_REACTION="${REVIEW_REACTION:-+1}"
+          case "$FINAL_REACTION" in
+            rocket)
+              echo "Review completed with no open critical/important issues. Adding 🚀 reaction..."
+              gh api "repos/$GITHUB_REPOSITORY/issues/comments/$COMMENT_ID/reactions" -f content='rocket' 2>/dev/null || true
+              ;;
+            +1)
+              echo "Review completed with open critical/important feedback. Adding 👍 reaction..."
+              gh api "repos/$GITHUB_REPOSITORY/issues/comments/$COMMENT_ID/reactions" -f content='+1' 2>/dev/null || true
+              ;;
+            *)
+              echo "Review completed. Adding 👍 reaction..."
+              gh api "repos/$GITHUB_REPOSITORY/issues/comments/$COMMENT_ID/reactions" -f content='+1' 2>/dev/null || true
+              ;;
+          esac
+        fi
+
+    - name: Fail Job on Review Error
+      if: inputs.fail_on_error == 'true' && steps.review.outputs.outcome != 'success'
+      shell: bash
+      run: |
+        echo "Review failed and fail_on_error is enabled." >&2
+        exit 1

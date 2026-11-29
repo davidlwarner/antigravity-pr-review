@@ -1,0 +1,228 @@
+name: Antigravity Reusable PR Review
+
+on:
+  workflow_call:
+    inputs:
+      pr_number:
+        description: Optional pull request number (useful for workflow_dispatch).
+        required: false
+        type: string
+        default: ''
+      review_model:
+        description: Primary Gemini model to use for reviews.
+        required: false
+        type: string
+        default: gemini-flash-latest
+      review_fallback_models:
+        description: Comma-separated fallback Gemini models.
+        required: false
+        type: string
+        default: gemini-pro-latest,gemini-3-flash-preview,gemini-3.1-pro-preview
+      review_focus:
+        description: Optional repository-specific focus areas appended to the reviewer prompt.
+        required: false
+        type: string
+        default: ''
+      guidelines_files:
+        description: Comma-separated list of repository guideline files to load if present.
+        required: false
+        type: string
+        default: GEMINI.md,AGENTS.md,CLAUDE.md
+      diff_exclude_patterns:
+        description: Comma-separated git pathspec patterns appended to default exclusions.
+        required: false
+        type: string
+        default: ''
+      trigger_phrase:
+        description: Comment phrase used to trigger manual re-reviews.
+        required: false
+        type: string
+        default: '@antigravity review'
+      max_diff_bytes:
+        description: Maximum git diff size (bytes/chars) sent to the model.
+        required: false
+        type: string
+        default: '40000'
+      attempt_timeout_seconds:
+        description: Timeout in seconds per model attempt.
+        required: false
+        type: string
+        default: '150.0'
+      python_version:
+        description: Python version provisioned by uv.
+        required: false
+        type: string
+        default: '3.11'
+      post_comment:
+        description: Whether to upsert the sticky PR comment.
+        required: false
+        type: boolean
+        default: true
+      update_reactions:
+        description: Whether to update trigger comment reactions.
+        required: false
+        type: boolean
+        default: true
+      fail_on_error:
+        description: Whether review errors should fail the workflow job.
+        required: false
+        type: boolean
+        default: false
+      allowed_trigger_associations:
+        description: Comma-separated GitHub author_association values allowed to trigger comment reviews.
+        required: false
+        type: string
+        default: OWNER,MEMBER,COLLABORATOR
+      allow_fork_prs:
+        description: Allow authorized maintainers to trigger comment reviews on fork PRs.
+        required: false
+        type: boolean
+        default: false
+      timeout_minutes:
+        description: Maximum job runtime in minutes.
+        required: false
+        type: number
+        default: 20
+    secrets:
+      GEMINI_API_KEY:
+        description: Gemini API key for the Antigravity SDK.
+        required: false
+
+jobs:
+  antigravity-review:
+    name: Antigravity PR Review
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+
+    steps:
+      - name: Authorize Trigger and Resolve PR
+        id: gate
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          IS_DRAFT: ${{ github.event.pull_request.draft }}
+          IS_PR_COMMENT: ${{ github.event.issue.pull_request != null }}
+          COMMENT_USER_TYPE: ${{ github.event.comment.user.type }}
+          COMMENT_AUTHOR_ASSOC: ${{ github.event.comment.author_association }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          TRIGGER_PHRASE: ${{ inputs.trigger_phrase }}
+          ALLOWED_ASSOCS: ${{ inputs.allowed_trigger_associations }}
+          ALLOW_FORK_PRS: ${{ inputs.allow_fork_prs }}
+          INPUT_PR_NUMBER: ${{ inputs.pr_number }}
+          EVENT_PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+          DEFAULT_BASE_REF: ${{ github.base_ref || github.event.pull_request.base.ref || 'main' }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          SHOULD_RUN="true"
+
+          if [ "$EVENT_NAME" = "pull_request" ] && [ "$IS_DRAFT" = "true" ]; then
+            echo "Skipping draft pull request."
+            SHOULD_RUN="false"
+          elif [ "$EVENT_NAME" = "issue_comment" ]; then
+            if [ "$IS_PR_COMMENT" != "true" ]; then
+              echo "Skipping comment on non-PR issue."
+              SHOULD_RUN="false"
+            elif [ "$COMMENT_USER_TYPE" = "Bot" ]; then
+              echo "Skipping bot comment."
+              SHOULD_RUN="false"
+            elif ! printf '%s' "$COMMENT_BODY" | grep -qiF -- "$TRIGGER_PHRASE"; then
+              echo "Comment does not contain trigger phrase. Skipping."
+              SHOULD_RUN="false"
+            else
+              AUTHORIZED="false"
+              IFS=',' read -ra ALLOWED_ARR <<< "$ALLOWED_ASSOCS"
+              for role in "${ALLOWED_ARR[@]}"; do
+                trimmed=$(printf '%s' "$role" | tr -d '[:space:]')
+                if [ -n "$trimmed" ] && [ "$COMMENT_AUTHOR_ASSOC" = "$trimmed" ]; then
+                  AUTHORIZED="true"
+                  break
+                fi
+              done
+              if [ "$AUTHORIZED" != "true" ]; then
+                echo "Skipping comment trigger: author association '$COMMENT_AUTHOR_ASSOC' is not in allowed list ($ALLOWED_ASSOCS)."
+                SHOULD_RUN="false"
+              fi
+            fi
+          fi
+
+          PR_NUM="${INPUT_PR_NUMBER:-$EVENT_PR_NUMBER}"
+          BASE_REF="${DEFAULT_BASE_REF:-main}"
+
+          if [ "$SHOULD_RUN" = "true" ] && [[ "$PR_NUM" =~ ^[0-9]+$ ]]; then
+            PR_META=$(gh pr view "$PR_NUM" --repo "$GITHUB_REPOSITORY" --json isCrossRepository,baseRefName 2>/dev/null || echo "{}")
+            IS_FORK=$(printf '%s' "$PR_META" | jq -r '.isCrossRepository // false')
+            RESOLVED_BASE=$(printf '%s' "$PR_META" | jq -r '.baseRefName // empty')
+            if [ -n "$RESOLVED_BASE" ]; then
+              BASE_REF="$RESOLVED_BASE"
+            fi
+
+            if [ "$EVENT_NAME" = "issue_comment" ] && [ "$IS_FORK" = "true" ] && [ "$ALLOW_FORK_PRS" != "true" ]; then
+              echo "Skipping comment-triggered review on fork PR #$PR_NUM (allow_fork_prs is false)."
+              SHOULD_RUN="false"
+            fi
+          fi
+
+          echo "should_run=$SHOULD_RUN" >> "$GITHUB_OUTPUT"
+          echo "pr_number=$PR_NUM" >> "$GITHUB_OUTPUT"
+          echo "base_ref=$BASE_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Acknowledge Review Request
+        if: steps.gate.outputs.should_run == 'true' && github.event_name == 'issue_comment' && github.event.comment.id != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COMMENT_ID: ${{ github.event.comment.id }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          if [[ "$COMMENT_ID" =~ ^[0-9]+$ ]]; then
+            echo "Acknowledging review trigger comment #$COMMENT_ID with 👀 reaction..."
+            gh api "repos/$GITHUB_REPOSITORY/issues/comments/$COMMENT_ID/reactions" -f content='eyes' \
+              || echo "Skipping reaction due to token permissions."
+          fi
+
+      - name: Checkout Caller Repository
+        if: steps.gate.outputs.should_run == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Checkout PR Head
+        if: steps.gate.outputs.should_run == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ steps.gate.outputs.pr_number }}
+        run: |
+          PR_NUM="$PR_NUMBER"
+          if [ -z "$PR_NUM" ]; then
+            PR_NUM=$(gh pr view --json number --jq .number 2>/dev/null || true)
+          fi
+          if [[ "$PR_NUM" =~ ^[0-9]+$ ]]; then
+            echo "Checking out PR #$PR_NUM..."
+            gh pr checkout "$PR_NUM" || true
+          fi
+
+      - name: Run Antigravity PR Review
+        if: steps.gate.outputs.should_run == 'true'
+        uses: davidlwarner/antigravity-pr-review@v1
+        with:
+          gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          base_ref: ${{ steps.gate.outputs.base_ref }}
+          pr_number: ${{ steps.gate.outputs.pr_number }}
+          trigger_comment_id: ${{ github.event.comment.id }}
+          review_model: ${{ inputs.review_model }}
+          review_fallback_models: ${{ inputs.review_fallback_models }}
+          review_focus: ${{ inputs.review_focus }}
+          guidelines_files: ${{ inputs.guidelines_files }}
+          diff_exclude_patterns: ${{ inputs.diff_exclude_patterns }}
+          trigger_phrase: ${{ inputs.trigger_phrase }}
+          max_diff_bytes: ${{ inputs.max_diff_bytes }}
+          attempt_timeout_seconds: ${{ inputs.attempt_timeout_seconds }}
+          python_version: ${{ inputs.python_version }}
+          post_comment: ${{ inputs.post_comment }}
+          update_reactions: ${{ inputs.update_reactions }}
+          fail_on_error: ${{ inputs.fail_on_error }}
